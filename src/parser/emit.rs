@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use crate::parser::{Class, Expr, Frame, IfChain, Member, Module, Param, Stmt, TypeRef};
 use crate::parser::stmt::TryChain;
 
@@ -211,18 +211,30 @@ enum Sink<'a> {
 pub fn emit_module(module: &Module) -> String {
     let mut out = String::new();
     if !module.extensions.is_empty() {
-        let names: Vec<String> = module.extensions.iter().map(|n| format!("_ext_{n}")).collect();
+        let mut names: Vec<String> = module.extensions.iter().map(|n| format!("_ext_{n}")).collect();
+        for n in &module.properties {
+            names.extend([format!("_set_{n}"), format!("_store_{n}"), format!("_update_{n}")]);
+        }
+        if !module.properties.is_empty() {
+            names.extend(["_overridable", "_override", "_stored_default"].map(String::from));
+        }
         out.push_str(&format!("from __extensions import {}\n", names.join(", ")));
     }
     // PEP 8: two blank lines around top-level functions.
     let mut prev_was_fn = false;
     for stmt in &module.body {
-        let is_fn = matches!(stmt, Stmt::Fn { .. } | Stmt::Class(_) | Stmt::Extension { .. });
+        let is_fn = matches!(stmt, Stmt::Fn { .. } | Stmt::Class(_) | Stmt::Extension { .. } | Stmt::Property { .. });
         if is_fn || prev_was_fn {
             blank_lines(&mut out, 2);
         }
         emit_stmt(stmt, 0, &mut out, Sink::Discard);
         prev_was_fn = is_fn;
+    }
+    if out.contains("@_computed\n") {
+        out = format!("{GET_HELPER}\n\n{out}");
+    }
+    if out.contains("_class_wins(") {
+        out = format!("{CLASS_WINS_HELPER}\n\n{out}");
     }
     // Names starting `_force` are reserved, so only a `force` can have written this.
     if out.contains("_force(") {
@@ -232,6 +244,30 @@ pub fn emit_module(module: &Module) -> String {
     out
 }
 
+/// A `get` without a `set`. It has no `__set__`, so assigning to the name stores
+/// an ordinary attribute, which Python then reads instead.
+const GET_HELPER: &str = r#"class _computed:
+    def __init__(self, compute):
+        self.compute = compute
+
+    def __get__(self, obj, owner=None):
+        return self if obj is None else self.compute(obj)
+"#;
+
+/// Wraps an extension on a class, so a subclass that declares `name` keeps its own.
+/// `value` is empty for a read and holds one item for a write.
+const CLASS_WINS_HELPER: &str = r#"def _class_wins(cls, name, extension):
+    def dispatch(self, *value):
+        for klass in type(self).__mro__:
+            if klass is cls:
+                break
+            if name in klass.__dict__ or name in klass.__dict__.get("_tooth_fields", ()):
+                return setattr(self, name, *value) if value else getattr(self, name)
+        return extension(self, *value)
+
+    return dispatch
+"#;
+
 /// Write to `_f_name` if the object has it, and to `name` otherwise.
 const FORCE_HELPER: &str = r#"def _force(obj, name, value, op=None):
     if op:
@@ -240,11 +276,56 @@ const FORCE_HELPER: &str = r#"def _force(obj, name, value, op=None):
     setattr(obj, storage if hasattr(obj, storage) else name, value)
 "#;
 
+/// `_stored_default` keeps a `let` property on the object, if it can hold one;
+/// a `str` or `int` can't, so it always reads the starting value.
+const PROPERTY_HELPERS: &str = r#"
+
+def _stored_default(obj, name, make):
+    own = getattr(obj, "__dict__", None)
+    if own is None:
+        return make(obj)
+    if name not in own:
+        own[name] = make(obj)
+    return own[name]
+
+
+def _overridable(name, compute):
+    def read(self):
+        own = getattr(self, "__dict__", {})
+        key = "_over_" + name
+        return own[key] if key in own else compute(self)
+
+    return read
+
+
+def _override(name):
+    def write(self, value):
+        own = getattr(type(self), name, None)
+        if isinstance(own, property) and own.fset is None:
+            raise AttributeError(f"`{name}` is frozen on {type(self).__name__}")
+        if not hasattr(self, "__dict__"):
+            raise AttributeError(f"a {type(self).__name__} can't store `{name}`")
+        setattr(self, "_over_" + name, value)
+
+    return write
+"#;
+
 /// The shared dispatchers. A type without the extension uses its own attribute.
-pub fn emit_extensions(names: &BTreeSet<&str>) -> String {
+pub fn emit_extensions(names: &BTreeSet<&str>, properties: &BTreeSet<&str>) -> String {
     let mut out = "from functools import singledispatch\n".to_string();
+    if !properties.is_empty() {
+        out.push_str("import operator as _operator\n");
+        out.push_str(PROPERTY_HELPERS);
+    }
     for name in names {
         out.push_str(&format!("\n\n@singledispatch\ndef _ext_{name}(self):\n    return self.{name}\n"));
+    }
+    for name in properties {
+        out.push_str(&format!("\n\n@singledispatch\ndef _set_{name}(self, value):\n    _store_{name}(self, value)\n"));
+        out.push_str(&format!("\n\n@singledispatch\ndef _store_{name}(self, value):\n    self.{name} = value\n"));
+        out.push_str(&format!(
+            "\n\ndef _update_{name}(self, op, value):\n    _set_{name}(self, getattr(_operator, op)(_ext_{name}(self), value))\n"
+        ));
     }
     out
 }
@@ -401,13 +482,54 @@ fn emit_stmt(stmt: &Stmt, depth: usize, out: &mut String, sink: Sink) {
             }
         }
         Stmt::Class(class) => emit_class(class, depth, out),
-        Stmt::Extension { target, method, func } => {
+        Stmt::Property { target, name, kind, func, over, guard } => {
+            emit_stmt(func, depth, out, Sink::Discard);
+            if let Stmt::Fn { name: function, .. } = &**func {
+                let target = emit(target, crate::parser::parser::RANGE);
+                let read = format!("lambda self: _stored_default(self, \"{name}\", {function})");
+                // `_set` is what an assignment calls: a `set` changes the value there,
+                // then `_store` puts it where this type keeps it.
+                let registrations = match *kind {
+                    // An `override` only changes reads; writes still reach the real attribute.
+                    "get" if *over => vec![("_ext", function.clone())],
+                    "get" => vec![
+                        ("_ext", format!("_overridable(\"{name}\", {function})")),
+                        ("_store", format!("_override(\"{name}\")")),
+                    ],
+                    "set" => vec![("_set", format!("lambda self, value: _store_{name}(self, {function}(self, value))"))],
+                    _ => vec![
+                        ("_ext", read),
+                        ("_store", format!("lambda self, value: setattr(self, \"{name}\", value)")),
+                    ],
+                };
+                for (dispatcher, mut registered) in registrations {
+                    if *guard {
+                        registered = format!("_class_wins({target}, \"{name}\", {registered})");
+                    }
+                    let dispatcher = format!("{dispatcher}_{name}");
+                    // Ints are floats too, unless `int` has its own version.
+                    let types = if target == "float" { vec!["float", "int"] } else { vec![target.as_str()] };
+                    for (i, ty) in types.into_iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(&format!(
+                                "{pad}if {ty} not in {dispatcher}.registry:\n{pad}    {dispatcher}.register({ty}, {registered})\n"
+                            ));
+                        } else {
+                            out.push_str(&format!("{pad}{dispatcher}.register({ty}, {registered})\n"));
+                        }
+                    }
+                }
+            }
+        }
+        Stmt::Extension { target, method, func, guard } => {
             emit_stmt(func, depth, out, Sink::Discard);
             if let Stmt::Fn { name, .. } = &**func {
                 let target = emit(target, crate::parser::parser::RANGE);
-                out.push_str(&format!(
-                    "{pad}_ext_{method}.register({target}, lambda self: {name}.__get__(self))\n"
-                ));
+                let mut registered = format!("lambda self: {name}.__get__(self)");
+                if *guard {
+                    registered = format!("_class_wins({target}, \"{method}\", {registered})");
+                }
+                out.push_str(&format!("{pad}_ext_{method}.register({target}, {registered})\n"));
                 // Ints are floats too, unless `int` has its own version.
                 if target == "float" {
                     out.push_str(&format!(
@@ -430,6 +552,46 @@ fn emit_stmt(stmt: &Stmt, depth: usize, out: &mut String, sink: Sink) {
     }
 }
 
+/// A property over `self._f_x`. Whichever half the class doesn't write comes from
+/// the parent's property, or else just reads or stores the value.
+fn emit_property(class: &Class, name: &str, depth: usize, out: &mut String) {
+    let pad = "    ".repeat(depth);
+    let slot = crate::parser::parser::slot(name);
+    let this = ["self".to_string()];
+    let get = class.members.iter().find_map(|m| match m {
+        Member::Get { name: n, scope, body } if n == name => Some((scope, body)),
+        _ => None,
+    });
+    let set = class.members.iter().find_map(|m| match m {
+        Member::Set { name: n, param, scope, body } if n == name => Some((param, scope, body)),
+        _ => None,
+    });
+    let parent = class.parent.as_ref().filter(|_| class.inherited.contains(name));
+
+    match (get, parent) {
+        (Some((scope, body)), _) => {
+            out.push_str(&format!("{pad}@property\n"));
+            emit_def(name, &this, &[], scope, body, Sink::Return, depth, out);
+        }
+        (None, Some(parent)) => out.push_str(&format!("{pad}{name} = property({parent}.{name}.fget)\n")),
+        (None, None) => out.push_str(&format!("{pad}@property\n{pad}def {name}(self):\n{pad}    return {slot}\n")),
+    }
+    // Without a setter, Python refuses writes, which is what `frozen` wants.
+    if class.sealed.contains(name) {
+        return;
+    }
+    blank_lines(out, 1);
+    match (set, parent) {
+        (Some((param, scope, body)), _) => {
+            out.push_str(&format!("{pad}@{name}.setter\n"));
+            let all = ["self".to_string(), param.clone()];
+            emit_def(name, &all, &[], scope, body, Sink::Assign(&slot), depth, out);
+        }
+        (None, Some(parent)) => out.push_str(&format!("{pad}{name} = {name}.setter({parent}.{name}.fset)\n")),
+        (None, None) => out.push_str(&format!("{pad}@{name}.setter\n{pad}def {name}(self, value):\n{pad}    {slot} = value\n")),
+    }
+}
+
 fn emit_class(class: &Class, depth: usize, out: &mut String) {
     let pad = "    ".repeat(depth);
     let inner = "    ".repeat(depth + 1);
@@ -442,6 +604,11 @@ fn emit_class(class: &Class, depth: usize, out: &mut String) {
             blank_lines(out, 1);
         }
     };
+    // Instance fields don't show on the class, so `_class_wins` needs telling.
+    if class.parent.is_some() && !class.fields.is_empty() {
+        let names: String = class.fields.iter().map(|f| format!("\"{f}\", ")).collect();
+        out.push_str(&format!("{inner}_tooth_fields = ({})\n\n", names.trim_end()));
+    }
     if !class.params.is_empty() || !class.init.is_empty() || class.super_args.is_some() {
         let mut params = vec!["self".to_string()];
         params.extend(class.params.iter().map(|(p, _)| signature(p)));
@@ -476,18 +643,25 @@ fn emit_class(class: &Class, depth: usize, out: &mut String) {
             out.push_str(&format!("{inner}    pass\n"));
         }
     }
-    let getter = |name: &str, out: &mut String| {
-        out.push_str(&format!(
-            "{inner}@property\n{inner}def {name}(self):\n{inner}    return {}\n",
-            crate::parser::parser::slot(name)
-        ));
-    };
-    for name in &class.frozen {
+    // Stored fields with a `get`, `set` or `frozen` become one property each. Those
+    // with only `frozen` go first; the rest go where their `get` or `set` is.
+    let has_get = |field: &str| class.members.iter().any(|m| matches!(m, Member::Get { name, .. } if name == field));
+    for name in class.frozen.iter().filter(|n| class.backed.contains(*n) && !has_get(n)) {
         gap(out);
-        getter(name, out);
+        emit_property(class, name, depth + 1, out);
     }
+    let mut done = HashSet::new();
     let this = ["self".to_string()];
     for member in &class.members {
+        if let Member::Get { name, .. } | Member::Set { name, .. } = member {
+            if class.backed.contains(name) {
+                if done.insert(name) {
+                    gap(out);
+                    emit_property(class, name, depth + 1, out);
+                }
+                continue;
+            }
+        }
         gap(out);
         match member {
             Member::Method(Stmt::Fn { name, params, ret, scope, body }) => {
@@ -501,17 +675,12 @@ fn emit_class(class: &Class, depth: usize, out: &mut String) {
             }
             Member::Method(_) => unreachable!("a method is always a `fn`"),
             Member::Get { name, scope, body } => {
-                out.push_str(&format!("{inner}@property\n"));
+                // `property` refuses writes; `_computed` lets them replace the value.
+                let decorator = if class.read_only.contains(name) { "property" } else { "_computed" };
+                out.push_str(&format!("{inner}@{decorator}\n"));
                 emit_def(name, &this, &[], scope, body, Sink::Return, depth + 1, out);
             }
-            Member::Set { name, param, scope, body } => {
-                getter(name, out);
-                blank_lines(out, 1);
-                out.push_str(&format!("{inner}@{name}.setter\n"));
-                let all = ["self".to_string(), param.clone()];
-                let target = crate::parser::parser::slot(name);
-                emit_def(name, &all, &[], scope, body, Sink::Assign(&target), depth + 1, out);
-            }
+            Member::Set { .. } => unreachable!("a `set` field is always backed"),
         }
     }
     if out.len() == start {

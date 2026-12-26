@@ -43,12 +43,19 @@ pub enum Stmt {
     Break,
     Continue,
     Expr(Expr),
-    /// `force obj.x = value` on something other than `self`: a call to `_force`.
+    /// A write done by a call, never a value: `force obj.x = value` on something
+    /// other than `self`, or an assignment to an extension property.
     Force(Expr),
     Raise(Expr),
     /// The Python lines for one `import`.
     Import(Vec<String>),
     Class(Box<Class>),
     /// `fn type.method`. `func` is a `Stmt::Fn` whose first parameter is `self`.
-    Extension { target: Expr, method: String, func: Box<Stmt> },
+    /// With `guard`, the target is one of our classes, and a subclass that declares
+    /// `method` itself keeps its own.
+    Extension { target: Expr, method: String, func: Box<Stmt>, guard: bool },
+    /// `get type.name`, `set type.name(value)` or `let type.name = value`.
+    /// `kind` is that first word, and `func` computes, stores or starts the value.
+    /// `over` is for `override`.
+    Property { target: Expr, name: String, kind: &'static str, func: Box<Stmt>, over: bool, guard: bool },
 }

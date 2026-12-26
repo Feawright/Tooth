@@ -31,6 +31,8 @@ struct Item {
     infix: Option<u8>,
     /// Infix methods this item declares, with their levels.
     operators: Vec<(String, u8)>,
+    /// `get`, `set` or `let`, for an extension property.
+    property: Option<&'static str>,
     start: usize,
     end: usize,
 }
@@ -136,10 +138,14 @@ fn scan(src: &str, tokens: &[Token]) -> Result<(Option<String>, Vec<Item>), (Spa
     let mut items = Vec::new();
     for (n, &start) in starts.iter().enumerate() {
         let end = starts.get(n + 1).copied().unwrap_or(tokens.len() - 1);
-        let mut keyword = word(start).to_string();
-        let mut name = word(start + 1).to_string();
+        // `override get type.name` is filed like `get type.name`.
+        let over = word(start) == "override" && word(start + 3) == ".";
+        let head = if over { start + 1 } else { start };
+        let mut keyword = word(head).to_string();
+        let mut name = word(head + 1).to_string();
         let (mut parent, mut infix) = (None, None);
         let mut operators = Vec::new();
+        let mut property = None;
         match keyword.as_str() {
             "module" => {
                 if n != 0 {
@@ -151,9 +157,18 @@ fn scan(src: &str, tokens: &[Token]) -> Result<(Option<String>, Vec<Item>), (Spa
                 module = Some(name);
                 continue;
             }
-            "fn" if word(start + 2) == "." => {
+            "fn" if word(head + 2) == "." => {
                 keyword = "extension".to_string();
-                name = format!("{name}.{}", word(start + 3));
+                name = format!("{name}.{}", word(head + 3));
+            }
+            "let" | "get" | "set" if word(head + 2) == "." => {
+                property = Some(match keyword.as_str() {
+                    "get" => "get",
+                    "set" => "set",
+                    _ => "let",
+                });
+                keyword = "extension".to_string();
+                name = format!("{name}.{}", word(head + 3));
             }
             "import" | "fn" | "let" => {}
             "infix" => {
@@ -192,13 +207,13 @@ fn scan(src: &str, tokens: &[Token]) -> Result<(Option<String>, Vec<Item>), (Spa
             }
             _ => return Err((tokens[start].span, format!("only imports, constants, functions, classes and instances go at the top level, not `{keyword}`"))),
         }
-        items.push(Item { keyword, name, parent, infix, operators, start, end });
+        items.push(Item { keyword, name, parent, infix, operators, property, start, end });
     }
     Ok((module, items))
 }
 
 /// For the `infix` at token `i`: its binding power, and where the name is.
-fn infix_header<'a>(word: impl Fn(usize) -> &'a str, i: usize) -> (u8, usize) {
+pub(crate) fn infix_header<'a>(word: impl Fn(usize) -> &'a str, i: usize) -> (u8, usize) {
     if word(i + 1) == "(" {
         (level_power(word(i + 2)), i + 5)
     } else {
@@ -381,6 +396,10 @@ pub fn compile(root: &Path, unsaved: &HashMap<PathBuf, String>) -> Result<BTreeM
                 if let Some((_, method)) = item.name.split_once('.') {
                     let methods = project.extensions.entry(file.module.clone()).or_default();
                     methods.insert(method.to_string());
+                    if item.property.is_some() {
+                        let properties = project.properties.entry(file.module.clone()).or_default();
+                        properties.insert(method.to_string());
+                    }
                 }
                 continue;
             }
@@ -558,8 +577,16 @@ pub fn compile(root: &Path, unsaved: &HashMap<PathBuf, String>) -> Result<BTreeM
                     if instances.contains(&owner) {
                         return Err(fail(file, format!("`{ty}` is an `instance`; put `{method}` inside it")));
                     }
-                    if !extended.insert(format!("{owner}.{method}")) {
-                        return Err(fail(file, format!("`{}` is already defined", item.name)));
+                    // `get` and `set` share a name; `fn` and `let` take both halves.
+                    let halves: &[&str] = match item.property {
+                        Some("get") => &["read"],
+                        Some("set") => &["write"],
+                        _ => &["read", "write"],
+                    };
+                    for half in halves {
+                        if !extended.insert(format!("{half} {owner}.{method}")) {
+                            return Err(fail(file, format!("`{}` is already defined", item.name)));
+                        }
                     }
                     functions.entry(&file.module).or_default().push(stmt);
                 }
@@ -604,7 +631,13 @@ pub fn compile(root: &Path, unsaved: &HashMap<PathBuf, String>) -> Result<BTreeM
             .filter(|(file, _)| file.module == module)
             .flat_map(|(_, parser)| parser.extensions.iter().cloned())
             .collect();
-        let code = emit_module(&Module { name: Some(module.to_string()), body, extensions });
+        let properties = files
+            .iter()
+            .zip(&parsers)
+            .filter(|(file, _)| file.module == module)
+            .flat_map(|(_, parser)| parser.properties.iter().cloned())
+            .collect();
+        let code = emit_module(&Module { name: Some(module.to_string()), body, extensions, properties });
         let path = out_dir.join(format!("{}.py", module.replace('.', "/")));
         outputs.insert(path, format!("{HEADER}{code}"));
     }
@@ -614,7 +647,8 @@ pub fn compile(root: &Path, unsaved: &HashMap<PathBuf, String>) -> Result<BTreeM
     let methods: BTreeSet<&str> =
         project.extensions.values().flatten().map(String::as_str).collect();
     if !methods.is_empty() {
-        let code = emit_extensions(&methods);
+        let properties = project.properties.values().flatten().map(String::as_str).collect();
+        let code = emit_extensions(&methods, &properties);
         outputs.insert(out_dir.join("__extensions.py"), format!("{HEADER}{code}"));
     }
     // `python output` runs this.

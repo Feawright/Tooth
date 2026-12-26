@@ -1,6 +1,6 @@
 //! Runs a `.thx` script. It's compiled into a temporary folder, which is deleted afterwards.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,8 +8,9 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::lexer::Lexer;
-use crate::parser::{emit_extensions, emit_module, Module, Parser, Project, Stmt};
-use crate::project::located;
+use crate::parser::{emit_extensions, emit_module, Module, ParseError, Parser, Project, Stmt};
+use crate::project::{infix_header, located};
+use crate::token::{Token, TokenKind};
 
 const EXTENSION: &str = "thx";
 /// What the parser calls the script's one module.
@@ -35,41 +36,107 @@ pub fn run(path: &Path, args: &[OsString]) -> Result<i32, String> {
 
 fn compile(path: &Path, text: &str) -> Result<Vec<Output>, String> {
     let tokens = Lexer::new(text).tokenise();
-    // `x.name` is only read as an extension call if `name` is known beforehand.
-    let methods: HashSet<String> = tokens
-        .windows(4)
-        .filter(|w| w[0].text(text) == "fn" && w[2].text(text) == ".")
-        .map(|w| w[3].text(text).to_string())
-        .collect();
+    let declared = declared(text, &tokens).map_err(|e| located(path, text, e))?;
 
     let mut project = Project::default();
     project.modules.entry(MODULE.to_string()).or_default();
     project.module = MODULE.to_string();
+    project.extensions.insert(MODULE.to_string(), declared.methods.clone());
+    project.properties.insert(MODULE.to_string(), declared.properties.clone());
+    project.operators.insert(MODULE.to_string(), declared.operators);
 
     let mut parser = Parser::new(text, tokens);
     parser.project = project;
-    parser.extensions = methods.clone();
+    parser.predeclare();
     let body = parser.script().map_err(|e| located(path, text, e))?;
 
     // Two definitions for one type would silently replace each other.
     let mut extended = HashSet::new();
     for stmt in &body {
-        if let Stmt::Extension { target, method, .. } = stmt {
-            if !extended.insert(format!("{target:?}.{method}")) {
+        // `get` and `set` share a name; `fn` and `let` take both halves.
+        let (target, name, halves): (_, _, &[&str]) = match stmt {
+            Stmt::Extension { target, method, .. } => (target, method, &["read", "write"]),
+            Stmt::Property { target, name, kind, .. } => match *kind {
+                "get" => (target, name, &["read"]),
+                "set" => (target, name, &["write"]),
+                _ => (target, name, &["read", "write"]),
+            },
+            _ => continue,
+        };
+        for half in halves {
+            if !extended.insert(format!("{half} {target:?}.{name}")) {
                 let path = path.display();
-                return Err(format!("{path}: `{method}` is defined twice for the same type"));
+                return Err(format!("{path}: `{name}` is defined twice for the same type"));
             }
         }
     }
 
     let extensions = parser.extensions.iter().cloned().collect();
-    let code = emit_module(&Module { name: None, body, extensions });
+    let properties = parser.properties.iter().cloned().collect();
+    let code = emit_module(&Module { name: None, body, extensions, properties });
     let mut files = vec![("__main__.py", code)];
-    if !methods.is_empty() {
-        let names: BTreeSet<&str> = methods.iter().map(String::as_str).collect();
-        files.push(("__extensions.py", emit_extensions(&names)));
+    if !declared.methods.is_empty() {
+        let names: BTreeSet<&str> = declared.methods.iter().map(String::as_str).collect();
+        let properties = declared.properties.iter().map(String::as_str).collect();
+        files.push(("__extensions.py", emit_extensions(&names, &properties)));
     }
     Ok(files)
+}
+
+/// What a script adds to types. The parser needs to know before it gets there.
+#[derive(Default)]
+struct Declared {
+    /// Extension names: methods and properties.
+    methods: HashSet<String>,
+    properties: HashSet<String>,
+    /// Infix methods and their levels.
+    operators: HashMap<String, u8>,
+}
+
+fn declared(text: &str, tokens: &[Token]) -> Result<Declared, ParseError> {
+    let word = |i: usize| tokens.get(i).map_or("", |t| t.text(text));
+    let mut found = Declared::default();
+    let (mut depth, mut line_start, mut in_class) = (0, true, false);
+    for (i, token) in tokens.iter().enumerate() {
+        match token.kind {
+            TokenKind::Indent => depth += 1,
+            TokenKind::Dedent => depth -= 1,
+            TokenKind::Newline | TokenKind::Eof => {}
+            _ if line_start => {
+                let over = depth == 0 && word(i) == "override" && word(i + 3) == ".";
+                let i = if over { i + 1 } else { i };
+                let first = word(i);
+                if depth == 0 {
+                    in_class = matches!(first, "class" | "instance");
+                }
+                let mut operator = None;
+                if depth == 0 && matches!(first, "fn" | "get" | "set" | "let") && word(i + 2) == "." {
+                    let name = word(i + 3).to_string();
+                    if first != "fn" {
+                        found.properties.insert(name.clone());
+                    }
+                    found.methods.insert(name);
+                } else if first == "infix" {
+                    let (bp, at) = infix_header(word, i);
+                    if depth == 0 && word(at + 1) == "." {
+                        found.methods.insert(word(at + 2).to_string());
+                        operator = Some((word(at + 2), bp));
+                    } else if depth == 1 && in_class {
+                        operator = Some((word(at), bp));
+                    }
+                }
+                if let Some((name, bp)) = operator {
+                    if found.operators.insert(name.to_string(), bp).is_some_and(|old| old != bp) {
+                        let message = format!("infix method `{name}` has two different levels");
+                        return Err(ParseError { span: token.span, message });
+                    }
+                }
+            }
+            _ => {}
+        }
+        line_start = matches!(token.kind, TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent);
+    }
+    Ok(found)
 }
 
 /// A new, empty folder under the system's temporary folder.

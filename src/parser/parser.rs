@@ -76,9 +76,17 @@ pub struct Class {
     pub init: Vec<Stmt>,
     pub init_scope: Frame,
     pub frozen: Vec<String>,
-    /// Fields with a `set` or `frozen`, inherited ones included. They're stored
-    /// as `self._f_x`; every other field is a plain `self.x`.
+    /// Fields with a `get`, `set` or `frozen`, inherited ones included. They're
+    /// stored as `self._f_x`; every other field is a plain `self.x`.
     pub backed: HashSet<String>,
+    /// The ones the parent already has a property for.
+    pub inherited: HashSet<String>,
+    /// Every `frozen` name, inherited ones included.
+    pub sealed: HashSet<String>,
+    /// This class's own plain fields.
+    pub fields: BTreeSet<String>,
+    /// Computed `get`s that are also `frozen`, the only ones that refuse a write.
+    pub read_only: HashSet<String>,
     pub members: Vec<Member>,
 }
 
@@ -92,6 +100,8 @@ pub enum Member {
 /// What subclasses need to know about a class.
 #[derive(Clone, Default)]
 pub(crate) struct ClassInfo {
+    /// Has a parent we know nothing about, so there may be members we can't see.
+    open: bool,
     /// An `instance` can't be inherited from.
     singleton: bool,
     /// Names that mean `self.name` inside the class.
@@ -101,6 +111,8 @@ pub(crate) struct ClassInfo {
     frozen: HashSet<String>,
     /// The fields stored as `self._f_x`.
     backed: HashSet<String>,
+    /// Frozen computed `get`s, inherited ones included.
+    read_only: HashSet<String>,
 }
 
 /// What a file needs to know about the rest of the project.
@@ -112,6 +124,8 @@ pub(crate) struct Project {
     pub(crate) packages: HashSet<String>,
     /// Module path to the extension method names it defines.
     pub(crate) extensions: HashMap<String, HashSet<String>>,
+    /// Module path to the extension property names it defines.
+    pub(crate) properties: HashMap<String, HashSet<String>>,
     /// Module path to its infix methods (in classes or extensions) and their levels.
     pub(crate) operators: HashMap<String, HashMap<String, u8>>,
     /// Full names of every `instance`: objects, so not usable as types.
@@ -126,6 +140,12 @@ struct ClassContext {
     info: ClassInfo,
     ctor_only: HashSet<String>,
     params: HashSet<String>,
+    /// This class's own `get`s.
+    getters: HashSet<String>,
+    /// Fields declared by a `let` in `init`.
+    lets: HashSet<String>,
+    /// The name of the `get` or `set` being parsed.
+    accessor: Option<String>,
     /// The scope level of the class's first body.
     base: usize,
     /// `frames.len()` while directly inside `init`.
@@ -165,6 +185,8 @@ pub struct Module {
     pub body: Vec<Stmt>,
     /// Extension names this module can use, imported from `__extensions`.
     pub extensions: BTreeSet<String>,
+    /// The ones that are properties, so assignments go through a setter.
+    pub properties: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -180,6 +202,9 @@ pub struct Parser<'a> {
 
     //Loop depth, for break/continue
     loops: usize,
+
+    /// In an extension, `self.<this>` is the object's own attribute, not the extension.
+    real: Option<String>,
 
     //🙃
     in_fn: bool,
@@ -217,6 +242,8 @@ pub struct Parser<'a> {
     predeclared: HashSet<String>,
     /// Extension names from this module and the modules this file imports.
     pub(crate) extensions: HashSet<String>,
+    /// The extension names that are properties.
+    pub(crate) properties: HashSet<String>,
 }
 
 /// The binding power of an `infix (level)`. No level means `compare`.
@@ -253,6 +280,7 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             loops: 0,
+            real: None,
             in_fn: false,
             infix: HashMap::new(),
             method_infix: HashMap::new(),
@@ -269,6 +297,7 @@ impl<'a> Parser<'a> {
             project: Project::default(),
             predeclared: HashSet::new(),
             extensions: HashSet::new(),
+            properties: HashSet::new(),
         }
     }
 
@@ -398,7 +427,12 @@ impl<'a> Parser<'a> {
         }
         let op = self.bump().text(self.src).to_string();
         let value = self.value(full)?;
-        Ok(Stmt::Assign { target, op, value })
+        match target {
+            Expr::Member { base, name } if self.properties.contains(&name) && !self.is_plain(&base, &name) => {
+                Ok(property_write(*base, &name, &op, value))
+            }
+            target => Ok(Stmt::Assign { target, op, value }),
+        }
     }
 
     /// If `name` belongs to an enclosing scope, remember that the current
@@ -423,6 +457,13 @@ impl<'a> Parser<'a> {
     /// Adjust an assignment target that is a field.
     fn field_target(&self, target: Expr, span: Span) -> Result<Expr, ParseError> {
         let Some(class) = &self.class else { return Ok(target) };
+        // Already the storage: the field's own `get` or `set` is writing to it.
+        if let Expr::Slot(name) = &target {
+            if class.info.frozen.contains(name) {
+                return Err(ParseError { span, message: format!("`{name}` is frozen") });
+            }
+            return Ok(target);
+        }
         let name = match &target {
             // In `init`, `age = age` stores the argument `age` in the field `age`.
             Expr::Name(n) if self.in_init() && class.info.fields.contains(n) => n.clone(),
@@ -431,6 +472,9 @@ impl<'a> Parser<'a> {
             }
             _ => return Ok(target),
         };
+        if class.info.read_only.contains(&name) {
+            return Err(ParseError { span, message: format!("`{name}` is frozen") });
+        }
         if class.info.frozen.contains(&name) {
             if self.in_init() {
                 return Ok(Expr::Slot(name));
@@ -440,12 +484,30 @@ impl<'a> Parser<'a> {
         Ok(self_member(name))
     }
 
+    /// `x` or `self.x`, where `x` is a member. Inside `get x` and `set x` it's
+    /// the storage itself, so an accessor never calls itself.
+    fn own_member(&self, name: String, span: Span) -> Result<Expr, ParseError> {
+        let Some(class) = &self.class else { return Ok(self_member(name)) };
+        if class.accessor.as_ref() != Some(&name) {
+            return Ok(self_member(name));
+        }
+        if class.info.backed.contains(&name) {
+            return Ok(Expr::Slot(name));
+        }
+        // A computed `get` may replace itself (to cache), but reading would recurse.
+        if self.at("=") {
+            return Ok(self_member(name));
+        }
+        let message = format!("`{name}` isn't stored, so its `get` can't read it; add `let {name}`");
+        Err(ParseError { span, message })
+    }
+
     /// A name in an expression: a local, a member of this class, or a global.
     fn resolve(&mut self, name: &str, span: Span) -> Result<Expr, ParseError> {
         if let Some(class) = &self.class {
             if !self.scopes.iter().skip(class.base).any(|s| s.contains(name)) {
                 if class.info.members.contains(name) {
-                    return Ok(self_member(name.to_string()));
+                    return self.own_member(name.to_string(), span);
                 }
                 if class.ctor_only.contains(name) {
                     return Err(ParseError {
@@ -563,7 +625,13 @@ impl<'a> Parser<'a> {
                     }
                     kind @ ("fn" | "get" | "set") => {
                         let member = word(i + 1).to_string();
-                        if !defined.insert(member.clone()) {
+                        let clash = match kind {
+                            "get" => getters.contains(&member) || (defined.contains(&member) && !setters.contains(&member)),
+                            "set" => setters.contains(&member) || (defined.contains(&member) && !getters.contains(&member)),
+                            _ => defined.contains(&member),
+                        };
+                        defined.insert(member.clone());
+                        if clash {
                             return Err(fail(format!("`{member}` is defined twice")));
                         }
                         if kind == "get" {
@@ -599,13 +667,14 @@ impl<'a> Parser<'a> {
             return Err(fail("you can't inherit from an `instance`".to_string()));
         }
         info.singleton = singleton;
+        info.open |= !known_parent;
         // A parent stores a plain field as `self.x`, so a child property would
         // catch the parent's own writes.
         if known_parent {
-            let mut added = setters.iter().chain(&frozen);
+            let mut added = setters.iter().chain(&frozen).chain(&getters);
             if let Some(n) = added.find(|n| info.fields.contains(*n) && !info.backed.contains(*n)) {
                 return Err(fail(format!(
-                    "`{n}` is a plain field in the parent class; declare its `set` or `frozen` there"
+                    "`{n}` is a plain field in the parent class; declare its `get`, `set` or `frozen` there"
                 )));
             }
         }
@@ -613,9 +682,11 @@ impl<'a> Parser<'a> {
         let inherited: HashSet<String> = info
             .members
             .iter()
-            .filter(|m| !info.fields.contains(*m) && !info.frozen.contains(*m))
+            .filter(|m| !info.fields.contains(*m))
+            .filter(|m| !info.frozen.contains(*m) || info.read_only.contains(*m))
             .cloned()
             .collect();
+        let inherited_backed = info.backed.clone();
         let mut stored = info.fields.clone();
         stored.extend(params.iter().filter(|(_, l)| *l).map(|(p, _)| p.name.clone()));
         info.fields = stored.iter().chain(&setters).cloned().collect();
@@ -623,13 +694,21 @@ impl<'a> Parser<'a> {
         info.members.extend(defined.iter().cloned());
         info.members.extend(frozen.iter().cloned());
         info.frozen.extend(frozen.iter().cloned());
-        info.backed.extend(setters.iter().chain(&frozen).cloned());
+        // A `get` needs storage only if there's a `let`; `init`'s are added as it's parsed.
+        let stored_frozen = frozen.iter().filter(|f| !getters.contains(*f));
+        info.backed.extend(setters.iter().chain(stored_frozen).cloned());
+        info.backed.extend(getters.iter().filter(|g| stored.contains(*g)).cloned());
+        let computed_frozen = getters.iter().filter(|g| info.frozen.contains(*g) && !stored.contains(*g));
+        info.read_only.extend(computed_frozen.cloned());
         let ctor_only: HashSet<String> =
             params.iter().filter(|(_, l)| !*l).map(|(p, _)| p.name.clone()).collect();
         self.class = Some(ClassContext {
             info,
             ctor_only: ctor_only.clone(),
             params: all,
+            getters: getters.clone(),
+            lets: HashSet::new(),
+            accessor: None,
             base: self.scopes.len(),
             init_depth: None,
         });
@@ -649,11 +728,9 @@ impl<'a> Parser<'a> {
             self.pos = body_start;
         }
 
-        let info = self.class.as_ref().expect("set above").info.clone();
-        stored.extend(info.fields.iter().filter(|f| !setters.contains(*f)).cloned());
-        if let Some(g) = getters.iter().find(|g| stored.contains(*g)) {
-            return Err(fail(format!("`{g}` is a stored field; `get` is for computed values")));
-        }
+        let class = self.class.as_ref().expect("set above");
+        let info = class.info.clone();
+        stored.extend(class.lets.iter().cloned());
         let mut methods = defined.iter().filter(|d| !getters.contains(*d) && !setters.contains(*d));
         if let Some(m) = methods.find(|m| stored.contains(*m)) {
             return Err(fail(format!("`{m}` is both a method and a field")));
@@ -662,7 +739,9 @@ impl<'a> Parser<'a> {
             return Err(fail(format!("`{f}` is already a method or `get` in the parent class")));
         }
         if known_parent {
-            if let Some(n) = setters.iter().chain(&frozen).find(|n| !stored.contains(*n)) {
+            let unset = setters.iter().find(|n| !stored.contains(*n));
+            let unfrozen = frozen.iter().find(|n| !stored.contains(*n) && !getters.contains(*n));
+            if let Some(n) = unset.or(unfrozen) {
                 return Err(fail(format!("there's no field `{n}` to set or freeze")));
             }
         }
@@ -688,7 +767,9 @@ impl<'a> Parser<'a> {
                     members.push(Member::Method(self.infix_decl()?));
                 } else if self.eat("get") {
                     let name = self.name()?;
+                    self.set_accessor(Some(name.clone()));
                     let (body, scope) = self.body_scope(HashSet::new(), Frame::default())?;
+                    self.set_accessor(None);
                     members.push(Member::Get { name, scope, body });
                 } else if self.eat("set") {
                     let name = self.name()?;
@@ -699,7 +780,9 @@ impl<'a> Parser<'a> {
                     }
                     self.expect(")")?;
                     let frame = Frame { no_return: true, ..Frame::default() };
+                    self.set_accessor(Some(name.clone()));
                     let (body, scope) = self.body_scope(HashSet::from([param.clone()]), frame)?;
+                    self.set_accessor(None);
                     let ends_in_value = matches!(
                         body.last(),
                         Some(Stmt::Expr(_) | Stmt::Try(_) | Stmt::If(IfChain { otherwise: Some(_), .. }))
@@ -719,9 +802,14 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let mut info = self.class.take().expect("set above").info;
+        let ClassContext { mut info, lets, .. } = self.class.take().expect("set above");
+        let lets = lets.into_iter();
+        let fields = params.iter().filter(|(_, l)| *l).map(|(p, _)| p.name.clone()).chain(lets);
+        let fields = fields.filter(|f| !info.backed.contains(f)).collect();
         info.fields = stored;
         let backed = info.backed.clone();
+        let sealed = info.frozen.clone();
+        let read_only = info.read_only.clone();
         self.classes.insert(format!("{}.{name}", self.project.module), info);
         let parent = parent.map(|p| match self.imported.get(&p) {
             Some((module, attr)) => format!("{module}.{attr}"),
@@ -737,8 +825,16 @@ impl<'a> Parser<'a> {
             init_scope,
             frozen,
             backed,
+            inherited: inherited_backed,
+            sealed,
+            fields,
+            read_only,
             members,
         })))
+    }
+
+    fn set_accessor(&mut self, name: Option<String>) {
+        self.class.as_mut().expect("accessors are in a class").accessor = name;
     }
 
     /// The full dotted name of something this file refers to by `name`.
@@ -757,6 +853,9 @@ impl<'a> Parser<'a> {
         }
         if let Some(operators) = self.project.operators.get(&self.project.module) {
             self.method_infix.extend(operators.clone());
+        }
+        if let Some(names) = self.project.properties.get(&self.project.module) {
+            self.properties.extend(names.iter().cloned());
         }
         for (name, infix) in names {
             if let Some(bp) = infix {
@@ -795,11 +894,28 @@ impl<'a> Parser<'a> {
 
     /// A full statement, including its line ending.
     fn statement(&mut self) -> Result<Stmt, ParseError> {
+        // Soft keyword: only `override fn/get/set type.name`.
+        let next = self.tokens.get(self.pos + 1).map_or("", |t| t.text(self.src));
+        let over = self.at("override") && matches!(next, "fn" | "get" | "set") && self.dot_at(3);
+        if over {
+            if self.in_fn {
+                return Err(self.error("`override` goes at the top level"));
+            }
+            self.pos += 1;
+        }
         if self.eat("fn") {
             if self.dot_at(1) {
-                return self.extension(None);
+                return self.extension(None, over);
             }
             return self.function(None);
+        }
+        for kind in ["get", "set"] {
+            // Soft keywords: only `get type.name` and `set type.name` are declarations.
+            let named = self.tokens.get(self.pos + 1).is_some_and(|t| t.kind == TokenKind::Name);
+            if self.at(kind) && named && self.dot_at(2) {
+                self.pos += 1;
+                return self.property(kind, over);
+            }
         }
         if self.eat("infix") {
             return self.infix_decl();
@@ -817,6 +933,9 @@ impl<'a> Parser<'a> {
             return self.while_loop();
         }
         if self.eat("let") {
+            if self.dot_at(1) {
+                return self.property("let", false);
+            }
             return self.let_stmt();
         }
         if self.eat("class") {
@@ -836,13 +955,39 @@ impl<'a> Parser<'a> {
         self.tokens.get(self.pos + offset).is_some_and(|t| t.text(self.src) == ".")
     }
 
+    /// A class's own member beats one added from outside, unless that's an
+    /// `override`. Returns whether `ty` is one of our classes.
+    fn check_clash(&self, ty: &str, name: &str, kind: &str, over: bool, span: Span) -> Result<bool, ParseError> {
+        let Some(info) = self.classes.get(&self.full_name(ty)) else { return Ok(false) };
+        let has = info.members.contains(name);
+        let message = if has && !over && kind == "let" {
+            format!("`{ty}` already has `{name}`")
+        } else if has && !over {
+            format!("`{ty}` already has `{name}`; use `override {kind} {ty}.{name}` to replace it outside the class")
+        } else if over && !has && !info.open {
+            format!("`{ty}` has no `{name}` to override")
+        } else {
+            return Ok(true);
+        };
+        Err(ParseError { span, message })
+    }
+
+    /// Is `base.name` a plain attribute even if there's an extension called `name`?
+    /// True for a class's own members on `self`, and for the name an extension is for.
+    fn is_plain(&self, base: &Expr, name: &str) -> bool {
+        matches!(base, Expr::Name(b) if b == "self")
+            && (self.real.as_deref() == Some(name)
+            || self.class.as_ref().is_some_and(|c| c.info.members.contains(name)))
+    }
+
     /// After `fn`: `type.method(params) -> ret`, then the body.
     /// `infix` is the binding power when this was declared with `infix fn`.
-    fn extension(&mut self, infix: Option<u8>) -> Result<Stmt, ParseError> {
+    fn extension(&mut self, infix: Option<u8>, over: bool) -> Result<Stmt, ParseError> {
         let span = self.peek().span;
         let ty = self.type_name()?;
         self.expect(".")?;
         let method = self.name()?;
+        let guard = self.check_clash(&ty, &method, "fn", over, span)?;
         let target = self.resolve(&ty, span)?;
         let mut params = if self.eat("(") { self.params()? } else { Vec::new() };
         if params.iter().any(|p| p.name == "self") {
@@ -856,10 +1001,74 @@ impl<'a> Parser<'a> {
         params.insert(0, Param { name: "self".to_string(), ty: None, default: None });
         let ret = if self.eat("->") { Some(self.type_name()?) } else { None };
         let names = params.iter().map(|p| p.name.clone()).collect();
+        self.real = over.then(|| method.clone());
         let (body, scope) = self.body_scope(names, Frame::default())?;
+        self.real = None;
         let name = format!("_on_{ty}_{method}");
         let func = Box::new(Stmt::Fn { name, params, ret, scope, body });
-        Ok(Stmt::Extension { target, method, func })
+        Ok(Stmt::Extension { target, method, func, guard })
+    }
+
+    /// After `get`, `set` or `let`: `type.name`, then a body, `(value)` and a
+    /// body, or `= value`.
+    fn property(&mut self, kind: &'static str, over: bool) -> Result<Stmt, ParseError> {
+        if self.in_fn {
+            return Err(self.error("extension properties go at the top level"));
+        }
+        let span = self.peek().span;
+        let ty = self.type_name()?;
+        self.expect(".")?;
+        let name = self.name()?;
+        let target = self.resolve(&ty, span)?;
+        // Classes are all parsed by now, so inherited `frozen`s are known too.
+        let owner = self.full_name(&ty);
+        if kind != "get" && self.classes.get(&owner).is_some_and(|c| c.frozen.contains(&name)) {
+            return Err(ParseError { span, message: format!("`{name}` is frozen, so it can't have a `{kind}`") });
+        }
+        let guard = self.check_clash(&ty, &name, kind, over, span)?;
+        let mut params = Vec::new();
+        if kind == "set" {
+            self.expect("(")?;
+            params = self.params()?;
+            if params.len() != 1 || params[0].name == "self" || params[0].default.is_some() {
+                let message = "a `set` takes exactly one value, like `set type.name(value)`".to_string();
+                return Err(ParseError { span, message });
+            }
+        }
+        params.insert(0, Param { name: "self".to_string(), ty: None, default: None });
+        let names: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+        self.real = Some(name.clone());
+        let (body, scope) = if kind == "let" {
+            self.expect("=")?;
+            // The value gets a function of its own, so it's fresh for each object.
+            let saved = self.in_fn;
+            self.in_fn = true;
+            self.scopes.push(names);
+            self.loop_locals.push(HashSet::new());
+            self.frames.push(Frame::default());
+            let value = self.value(true);
+            self.scopes.pop();
+            self.loop_locals.pop();
+            let scope = self.frames.pop().expect("pushed above");
+            self.in_fn = saved;
+            (vec![Stmt::Expr(value?)], scope)
+        } else {
+            let frame = Frame { no_return: kind == "set", ..Frame::default() };
+            self.body_scope(names, frame)?
+        };
+        self.real = None;
+        // Like a class `set`, the body ends with the value to store.
+        let ends_in_value = matches!(
+            body.last(),
+            Some(Stmt::Expr(_) | Stmt::Try(_) | Stmt::If(IfChain { otherwise: Some(_), .. }))
+        );
+        if kind == "set" && !ends_in_value {
+            return Err(self.error("a `set` block must end with the value to store"));
+        }
+        let ret = None;
+        let prefix = if kind == "let" { "default" } else { kind };
+        let func = Box::new(Stmt::Fn { name: format!("_prop_{prefix}_{ty}_{name}"), params, ret, scope, body });
+        Ok(Stmt::Property { target, name, kind, func, over, guard })
     }
 
     /// After `import`: `a`, `a.b.c` or `..a.b`, then an optional `as name`.
@@ -923,6 +1132,9 @@ impl<'a> Parser<'a> {
             };
             if let Some(methods) = self.project.extensions.get(target) {
                 self.extensions.extend(methods.iter().cloned());
+            }
+            if let Some(names) = self.project.properties.get(target) {
+                self.properties.extend(names.iter().cloned());
             }
             if let Some(operators) = self.project.operators.get(target) {
                 for (op, &bp) in operators {
@@ -1067,6 +1279,7 @@ impl<'a> Parser<'a> {
         let span = self.peek().span;
         let target = match self.expr()? {
             Expr::Extension { base, name } => Expr::Member { base, name },
+            Expr::Slot(n) => self_member(n),
             Expr::Name(n) if self.in_init() && self.class.as_ref().is_some_and(|c| c.info.fields.contains(&n)) => {
                 self_member(n)
             }
@@ -1229,7 +1442,7 @@ impl<'a> Parser<'a> {
             if self.in_fn {
                 return Err(self.error("extension functions go at the top level"));
             }
-            return self.extension(Some(bp));
+            return self.extension(Some(bp), false);
         }
         self.function(Some(bp))
     }
@@ -1429,7 +1642,13 @@ impl<'a> Parser<'a> {
             self.mark_loop_local(&name);
             return name;
         }
-        let info = &mut self.class.as_mut().expect("a field is in a class").info;
+        let class = self.class.as_mut().expect("a field is in a class");
+        class.lets.insert(name.clone());
+        let info = &mut class.info;
+        if class.getters.contains(&name) {
+            info.backed.insert(name.clone());
+            info.read_only.remove(&name);
+        }
         info.members.insert(name.clone());
         info.fields.insert(name.clone());
         // Storing directly means a `let` never runs the field's `set`.
@@ -1673,9 +1892,17 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.eat(".") {
+                let span = self.peek().span;
                 let name = self.name()?;
+                if matches!(&lhs, Expr::Name(n) if n == "self")
+                    && self.class.as_ref().is_some_and(|c| c.accessor.as_ref() == Some(&name))
+                {
+                    lhs = self.own_member(name, span)?;
+                    continue;
+                }
+                let plain = self.is_plain(&lhs, &name);
                 let base = Box::new(lhs);
-                lhs = if self.extensions.contains(&name) {
+                lhs = if self.extensions.contains(&name) && !plain {
                     Expr::Extension { base, name }
                 } else {
                     Expr::Member { base, name }
@@ -1717,7 +1944,7 @@ impl<'a> Parser<'a> {
             } else if self.method_infix.contains_key(op) {
                 // `a dot b` is `a.dot(b)`, going through the dispatcher for extensions.
                 let (base, name) = (Box::new(lhs), op.to_string());
-                let callee = if self.extensions.contains(&name) {
+                let callee = if self.extensions.contains(&name) && !self.is_plain(&base, &name) {
                     Expr::Extension { base, name }
                 } else {
                     Expr::Member { base, name }
@@ -1853,6 +2080,25 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// `base.name = value` where `name` is an extension property. Compound operators
+/// go through a helper, so that `base` is only evaluated once.
+fn property_write(base: Expr, name: &str, op: &str, value: Expr) -> Stmt {
+    let function = match op {
+        "+=" => Some("iadd"),
+        "-=" => Some("isub"),
+        "*=" => Some("imul"),
+        "/=" => Some("itruediv"),
+        "%=" => Some("imod"),
+        _ => None,
+    };
+    let (helper, args) = match function {
+        Some(f) => ("_update", vec![base, Expr::Literal(format!("\"{f}\"")), value]),
+        None => ("_set", vec![base, value]),
+    };
+    let callee = Box::new(Expr::Name(format!("{helper}_{name}")));
+    Stmt::Force(Expr::Call { callee, args })
+}
+
 fn self_member(name: String) -> Expr {
     Expr::Member { base: Box::new(Expr::Name("self".to_string())), name }
 }
@@ -1860,4 +2106,3 @@ fn self_member(name: String) -> Expr {
 pub(crate) fn slot(name: &str) -> String {
     format!("self._f_{name}")
 }
-
